@@ -57,75 +57,101 @@ export async function listRearLenses(): Promise<LensDevice[]> {
   return found;
 }
 
-async function openStream(deviceId?: string): Promise<MediaStream> {
-  const video: MediaTrackConstraints = {
-    facingMode: deviceId ? undefined : { ideal: "environment" },
-    width: { ideal: 4032 },
-    height: { ideal: 3024 },
-    frameRate: { ideal: 30 },
-  };
-  if (deviceId) video.deviceId = { exact: deviceId };
+function mediaError(name: string, message: string): Error {
+  const error = new Error(message);
+  error.name = name;
+  return error;
+}
+
+async function getUserMediaSafe(video: boolean | MediaTrackConstraints): Promise<MediaStream> {
+  if (!window.isSecureContext) {
+    throw mediaError("SecurityError", "Aparat działa tylko na stronie HTTPS.");
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw mediaError("NotSupportedError", "Ta przeglądarka nie udostępnia aparatu stronie.");
+  }
   return navigator.mediaDevices.getUserMedia({ audio: false, video });
 }
 
-export async function startCamera(lens: LensId = "wide"): Promise<CameraState> {
-  stopCamera();
-  const permission = await openStream();
-  permission.getTracks().forEach((track) => track.stop());
-  const lenses = await listRearLenses();
-  const chosen = lenses.find((item) => item.lens === lens) || lenses[0];
-  const stream = await openStream(chosen?.deviceId);
-  const track = stream.getVideoTracks()[0];
-  const caps = track.getCapabilities?.() as MediaTrackCapabilities & { torch?: boolean; width?: { max?: number }; height?: { max?: number } };
-  if (caps?.width?.max && caps?.height?.max) {
+async function openStream(deviceId?: string): Promise<MediaStream> {
+  const attempts: Array<boolean | MediaTrackConstraints> = [];
+  if (deviceId) attempts.push({ deviceId: { exact: deviceId } });
+  attempts.push({ facingMode: { ideal: "environment" } });
+  attempts.push(true);
+  let lastError: unknown;
+  for (const video of attempts) {
     try {
-      await track.applyConstraints({ width: { ideal: caps.width.max }, height: { ideal: caps.height.max } });
-    } catch {
-      /* keep the stream Safari already opened */
+      return await getUserMediaSafe(video);
+    } catch (error) {
+      lastError = error;
+      const name = error instanceof Error ? error.name : "";
+      if (name !== "OverconstrainedError" && name !== "ConstraintNotSatisfiedError" && name !== "NotFoundError") {
+        throw error;
+      }
     }
   }
-  state.stream = stream;
-  state.track = track;
-  state.active = chosen || null;
-  state.torchSupported = Boolean(caps && "torch" in caps && caps.torch);
-  state.torch = false;
-  state.simultaneous = await probeSimultaneous(lenses);
-  return state;
+  throw lastError instanceof Error ? lastError : mediaError("NotFoundError", "Nie znaleziono aparatu.");
 }
 
-async function probeSimultaneous(lenses: LensDevice[]): Promise<boolean> {
-  const wide = lenses.find((item) => item.lens === "wide");
-  const ultra = lenses.find((item) => item.lens === "ultrawide");
-  if (!wide || !ultra || !state.track) return false;
-  let second: MediaStream | null = null;
-  try {
-    second = await openStream(ultra.deviceId);
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    const firstLive = state.track.readyState === "live" && !state.track.muted;
-    const secondTrack = second.getVideoTracks()[0];
-    const secondLive = secondTrack && secondTrack.readyState === "live" && !secondTrack.muted;
-    return Boolean(firstLive && secondLive);
-  } catch {
-    return false;
-  } finally {
-    second?.getTracks().forEach((track) => track.stop());
-    if (state.track && state.track.readyState !== "live" && state.active) {
-      const restored = await openStream(state.active.deviceId);
-      state.stream = restored;
-      state.track = restored.getVideoTracks()[0];
+/** Call this directly from a tap handler. iOS drops camera permission after any earlier await. */
+export function requestCameraFromGesture(): Promise<MediaStream> {
+  return getUserMediaSafe({ facingMode: { ideal: "environment" } }).catch((error: unknown) => {
+    const name = error instanceof Error ? error.name : "";
+    if (name === "OverconstrainedError" || name === "ConstraintNotSatisfiedError" || name === "NotFoundError") {
+      return getUserMediaSafe(true);
     }
+    throw error;
+  });
+}
+
+async function upgradeTrack(track: MediaStreamTrack): Promise<void> {
+  const caps = track.getCapabilities?.() as MediaTrackCapabilities & { width?: { max?: number }; height?: { max?: number } };
+  const width = Math.min(caps?.width?.max || 1920, 1920);
+  const height = Math.min(caps?.height?.max || 1080, 1440);
+  try {
+    await track.applyConstraints({ width: { ideal: width }, height: { ideal: height }, frameRate: { ideal: 30 } });
+  } catch {
+    /* Safari can reject the upgrade and still keep the preview running. */
   }
+}
+
+export async function startCamera(lens: LensId = "wide", existing?: MediaStream | null): Promise<CameraState> {
+  if (existing) {
+    if (state.stream && state.stream !== existing) stopCamera(false);
+  } else {
+    stopCamera();
+  }
+  const stream = existing ?? (await requestCameraFromGesture());
+  const track = stream.getVideoTracks()[0];
+  if (!track) {
+    stream.getTracks().forEach((item) => item.stop());
+    throw mediaError("NotFoundError", "Strumień aparatu nie zawiera obrazu.");
+  }
+  await upgradeTrack(track);
+  const lenses = await listRearLenses();
+  const chosen = lenses.find((item) => item.lens === lens) || lenses[0] || null;
+  state.stream = stream;
+  state.track = track;
+  state.active = chosen;
+  const caps = track.getCapabilities?.() as MediaTrackCapabilities & { torch?: boolean };
+  state.torchSupported = Boolean(caps && "torch" in caps && caps.torch);
+  state.torch = false;
+  // Opening a second rear camera stops the first one on iPhone, so do not probe here.
+  state.simultaneous = false;
+  return state;
 }
 
 export async function switchLens(lens: LensId): Promise<CameraState> {
   const target = state.lenses.find((item) => item.lens === lens);
   if (!target) return state;
   if (state.active?.deviceId === target.deviceId && state.track?.readyState === "live") return state;
-  stopCamera(false);
+  const previous = state.stream;
   const stream = await openStream(target.deviceId);
+  previous?.getTracks().forEach((track) => track.stop());
   state.stream = stream;
   state.track = stream.getVideoTracks()[0];
   state.active = target;
+  if (state.track) await upgradeTrack(state.track);
   const caps = state.track.getCapabilities?.() as MediaTrackCapabilities & { torch?: boolean };
   state.torchSupported = Boolean(caps && "torch" in caps && caps.torch);
   if (state.torch && state.torchSupported) await setTorch(true);

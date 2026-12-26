@@ -1,4 +1,4 @@
-const CACHE = "skaner-3d-v1";
+const CACHE = "skaner-3d-v2";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

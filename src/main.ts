@@ -12,7 +12,7 @@ import {
   type PhotoRecord,
   type SessionRecord,
 } from "./db";
-import { cameraState, grabFrame, setTorch, startCamera, stopCamera, switchLens } from "./camera";
+import { cameraState, grabFrame, requestCameraFromGesture, setTorch, startCamera, stopCamera, switchLens } from "./camera";
 import { measureSharpness } from "./sharpness";
 import { mountViewer, type ViewerHandle } from "./viewer";
 
@@ -68,7 +68,9 @@ let view: View = "home";
 let activeSession: SessionRecord | null = null;
 let viewer: ViewerHandle | null = null;
 let captureTimer: number | null = null;
+let pendingCamera: Promise<MediaStream> | null = null;
 let orientationReady = false;
+let orientationListening = false;
 let heading: number | null = null;
 let elevation: number | null = null;
 const coverage = new Set<string>();
@@ -126,7 +128,10 @@ async function renderHome() {
       <button class="ghost" data-open="${session.id}">Otwórz</button></div>`);
     list.appendChild(row);
   }
-  screen.querySelector("#new")!.addEventListener("click", () => void createSession());
+  screen.querySelector("#new")!.addEventListener("click", () => {
+    pendingCamera = requestCameraFromGesture();
+    void createSession();
+  });
   screen.querySelectorAll("[data-go]").forEach((btn) => btn.addEventListener("click", () => setView((btn as HTMLElement).dataset.go as View)));
   screen.querySelectorAll("[data-open]").forEach((btn) => btn.addEventListener("click", async () => {
     activeSession = (await getSession((btn as HTMLElement).dataset.open!)) || null;
@@ -209,18 +214,75 @@ function renderTips() {
 }
 
 async function ensureOrientation(): Promise<void> {
-  const DOE = DeviceOrientationEvent as unknown as { requestPermission?: () => Promise<string> };
-  if (typeof DOE.requestPermission === "function") {
-    const result = await DOE.requestPermission();
-    orientationReady = result === "granted";
-  } else {
-    orientationReady = true;
+  try {
+    const DOE = DeviceOrientationEvent as unknown as { requestPermission?: () => Promise<string> };
+    if (typeof DOE.requestPermission === "function") {
+      const result = await DOE.requestPermission();
+      orientationReady = result === "granted";
+    } else {
+      orientationReady = true;
+    }
+    if (!orientationReady || orientationListening) return;
+    orientationListening = true;
+    window.addEventListener("deviceorientation", (event) => {
+      heading = event.alpha;
+      elevation = event.beta;
+    });
+  } catch {
+    orientationReady = false;
   }
-  if (!orientationReady) return;
-  window.addEventListener("deviceorientation", (event) => {
-    heading = event.alpha;
-    elevation = event.beta;
-  });
+}
+
+function inAppBrowser(): boolean {
+  const ua = navigator.userAgent || "";
+  if (/FBAN|FBAV|Instagram|Line\/|Grok|Twitter|MicroMessenger|Snapchat/i.test(ua)) return true;
+  const iOS = /iPhone|iPad|iPod/i.test(ua);
+  const safari = /Safari/i.test(ua) && !/CriOS|FxiOS|EdgiOS|OPiOS|Chrome|Android/i.test(ua);
+  const standalone = (navigator as Navigator & { standalone?: boolean }).standalone === true;
+  return iOS && !safari && !standalone;
+}
+
+function cameraFailureMessage(error: unknown): string {
+  const name = error instanceof Error ? error.name : "";
+  if (!window.isSecureContext || name === "SecurityError") {
+    return "Aparat działa tylko przez HTTPS. Otwórz https://krz4czy.github.io/skaner-3d/ w Safari.";
+  }
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return "Nie znaleziono aparatu. Sprawdź, czy żadna inna aplikacja go nie blokuje, i spróbuj ponownie.";
+  }
+  if (inAppBrowser() || name === "NotSupportedError" || !navigator.mediaDevices?.getUserMedia) {
+    return "Ta przeglądarka w aplikacji nie daje stronie dostępu do aparatu. Skopiuj link i otwórz go w Safari: stuknij w pasek adresu albo menu i wybierz Otwórz w Safari.";
+  }
+  if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+    return "Brak zgody na aparat. W Safari wejdź w aA → Ustawienia witryny → Aparat i wybierz Zezwalaj, potem odśwież stronę.";
+  }
+  if (name === "NotReadableError" || name === "TrackStartError") {
+    return "Aparat jest zajęty albo nie da się go uruchomić. Zamknij inne aplikacje z kamerą i spróbuj ponownie.";
+  }
+  if (name === "OverconstrainedError" || name === "ConstraintNotSatisfiedError") {
+    return "iPhone odrzucił ustawienia aparatu. Możesz zrobić zdjęcia aparatem systemowym poniżej.";
+  }
+  const detail = error instanceof Error && error.message ? ` (${error.message})` : "";
+  return `Nie udało się włączyć podglądu aparatu${detail}. Możesz zrobić zdjęcia aparatem systemowym.`;
+}
+
+async function copyPageLink(): Promise<boolean> {
+  const link = location.href;
+  try {
+    await navigator.clipboard.writeText(link);
+    return true;
+  } catch {
+    const field = document.createElement("textarea");
+    field.value = link;
+    field.setAttribute("readonly", "");
+    field.style.position = "fixed";
+    field.style.left = "-9999px";
+    document.body.appendChild(field);
+    field.select();
+    const ok = document.execCommand("copy");
+    field.remove();
+    return ok;
+  }
 }
 
 function sectorKey(): string | null {
@@ -260,11 +322,17 @@ async function renderCapture() {
     <div class="capture"><video id="video" playsinline muted autoplay></video>
       <div class="hud"><div class="pill" id="status">Uruchamiam aparat…</div>${coverageSvg()}<div class="pill" id="lens">Obiektyw</div></div>
     </div>
+    <section class="card camera-error hidden" id="camera-error">
+      <p class="small" id="camera-error-text"></p>
+      <button class="primary" id="copy-link">Kopiuj link do Safari</button>
+      <button class="ghost" id="system-camera">Zrób zdjęcie aparatem systemowym</button>
+    </section>
     <div class="row">
       <button class="ghost" id="auto">Auto: start</button>
       <button class="primary" id="shot">Migawka</button>
       <button class="ghost" id="import">Galeria</button>
     </div>
+    <button class="ghost" id="system-camera-always">Aparat systemowy, gdy podgląd nie działa</button>
     <div class="row">
       <label class="small">Wyzwalanie
         <select id="mode"><option value="time">co 1,2 s</option><option value="angle">co 12°</option></select>
@@ -274,36 +342,62 @@ async function renderCapture() {
       </label>
     </div>
     <input id="file" class="hidden" type="file" accept="image/*" multiple />
+    <input id="system-file" class="hidden" type="file" accept="image/*" capture="environment" multiple />
     <p class="small muted" id="hint">Trzymaj detal w kadrze. Rozmyte klatki są odrzucane.</p>
   </main>`);
   app.appendChild(screen);
   const video = screen.querySelector<HTMLVideoElement>("#video")!;
+  video.playsInline = true;
+  video.muted = true;
+  video.autoplay = true;
+  video.setAttribute("playsinline", "true");
+  video.setAttribute("webkit-playsinline", "true");
   const status = screen.querySelector("#status")!;
   const lensLabel = screen.querySelector("#lens")!;
+  const cameraError = screen.querySelector("#camera-error")!;
+  const cameraErrorText = screen.querySelector("#camera-error-text")!;
 
   screen.querySelector("#back")!.addEventListener("click", () => {
     stopCamera();
     setView("review");
   });
 
+  const showCameraError = (error: unknown) => {
+    const message = cameraFailureMessage(error);
+    status.textContent = "Podgląd aparatu nie działa.";
+    cameraErrorText.textContent = message;
+    cameraError.classList.remove("hidden");
+    console.error(error);
+  };
+
   try {
-    await ensureOrientation();
-    await startCamera("wide");
+    const gestureStream = pendingCamera ? await pendingCamera : null;
+    pendingCamera = null;
+    await startCamera("wide", gestureStream);
     video.srcObject = cameraState().stream;
     await video.play();
     const cam = cameraState();
     const dual = cam.lenses.some((item) => item.lens === "ultrawide");
     status.textContent = dual
-      ? cam.simultaneous
-        ? "Oba obiektywy mogą działać naraz."
-        : "Safari daje jeden aparat naraz — przełączam obiektywy po kolei."
+      ? "Safari daje jeden aparat naraz — przełączam obiektywy po kolei."
       : "Widzę jeden aparat tylny.";
     lensLabel.textContent = cam.active?.lens === "ultrawide" ? "Ultraszeroki" : "Główny";
     if (!cam.torchSupported) (screen.querySelector("#torch") as HTMLButtonElement).disabled = true;
+    void ensureOrientation();
   } catch (error) {
-    status.textContent = "Brak dostępu do aparatu. Zezwól Safari na kamerę.";
-    console.error(error);
+    pendingCamera = null;
+    showCameraError(error);
   }
+
+  screen.querySelector("#copy-link")!.addEventListener("click", async () => {
+    const ok = await copyPageLink();
+    cameraErrorText.textContent = ok
+      ? "Link skopiowany. Wklej go w Safari i zezwól na aparat."
+      : `Skopiuj ten adres i otwórz go w Safari: ${location.href}`;
+  });
+  const openSystemCamera = () => screen.querySelector<HTMLInputElement>("#system-file")!.click();
+  screen.querySelector("#system-camera")!.addEventListener("click", openSystemCamera);
+  screen.querySelector("#system-camera-always")!.addEventListener("click", openSystemCamera);
 
   let auto = false;
   let lastShot = 0;
@@ -379,8 +473,7 @@ async function renderCapture() {
     (screen.querySelector("#auto") as HTMLButtonElement).textContent = auto ? "Auto: stop" : "Auto: start";
   });
   screen.querySelector("#import")!.addEventListener("click", () => screen.querySelector<HTMLInputElement>("#file")!.click());
-  screen.querySelector("#file")!.addEventListener("change", async (event) => {
-    const files = [...((event.target as HTMLInputElement).files || [])];
+  const importFiles = async (files: File[], source: string) => {
     for (const file of files) {
       const bitmap = await createImageBitmap(file);
       const sharpness = measureSharpness(bitmap, bitmap.width, bitmap.height);
@@ -400,7 +493,17 @@ async function renderCapture() {
       bitmap.close();
     }
     await refreshCount();
-    status.textContent = `Dodano ${files.length} zdjęć z galerii.`;
+    status.textContent = `Dodano ${files.length} zdjęć ${source}.`;
+  };
+  screen.querySelector("#file")!.addEventListener("change", async (event) => {
+    const input = event.target as HTMLInputElement;
+    await importFiles([...(input.files || [])], "z galerii");
+    input.value = "";
+  });
+  screen.querySelector("#system-file")!.addEventListener("change", async (event) => {
+    const input = event.target as HTMLInputElement;
+    await importFiles([...(input.files || [])], "z aparatu systemowego");
+    input.value = "";
   });
 
   stopCaptureLoop();
@@ -474,7 +577,10 @@ async function renderReview() {
     thumbs.appendChild(img);
   }
   screen.querySelector("[data-go]")!.addEventListener("click", () => setView("home"));
-  screen.querySelector("#more")!.addEventListener("click", () => setView("capture"));
+  screen.querySelector("#more")!.addEventListener("click", () => {
+    pendingCamera = requestCameraFromGesture();
+    setView("capture");
+  });
   screen.querySelector("#drop")!.addEventListener("click", async () => {
     await deleteSession(activeSession!.id);
     activeSession = null;
