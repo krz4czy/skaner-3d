@@ -6,6 +6,8 @@ Telefon zbiera zdjęcia z aparatu tylnego. Czujnika TrueDepth przeglądarka nie 
 
 Aplikacja: [https://krz4czy.github.io/skaner-3d/](https://krz4czy.github.io/skaner-3d/)
 
+Wdrożenie idzie przez GitHub Actions po zmianie na `main`.
+
 ## Co zrobić, żeby rekonstrukcja działała
 
 1. Na komputerze z Windows uruchom **jeden plik**: [Skaner3D.exe](https://github.com/krz4czy/skaner-3d/releases/latest/download/Skaner3D.exe).  
