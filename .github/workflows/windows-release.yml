@@ -1,0 +1,38 @@
+name: Windows launcher
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+      - name: Pack backend into the launcher
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path windows/payload | Out-Null
+          Copy-Item backend/server.py, backend/pipeline.py, backend/meshutil.py, backend/requirements.txt windows/payload/
+      - name: Build Skaner3D.exe
+        working-directory: windows
+        run: go build -trimpath -ldflags "-s -w" -o Skaner3D.exe .
+      - name: Publish release asset
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view launcher --repo $env:GITHUB_REPOSITORY 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create launcher --repo $env:GITHUB_REPOSITORY --latest --title "Skaner 3D launcher" --notes "Uruchom Skaner3D.exe na komputerze z Windows. Pierwsze uruchomienie pobiera COLMAP, OpenMVS i Pythona, startuje backend i włącza tailscale serve." windows/Skaner3D.exe Skaner3D.bat
+          } else {
+            gh release upload launcher windows/Skaner3D.exe Skaner3D.bat --repo $env:GITHUB_REPOSITORY --clobber
+            gh release edit launcher --repo $env:GITHUB_REPOSITORY --latest
+          }
