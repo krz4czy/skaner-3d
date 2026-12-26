@@ -97,12 +97,22 @@ if errorlevel 1 (
   timeout /t 3 /nobreak >nul
 )
 
-set "TS=tailscale"
+set "TS="
 if exist "%ProgramFiles%\Tailscale\tailscale.exe" set "TS=%ProgramFiles%\Tailscale\tailscale.exe"
-"%TS%" serve --bg --https=443 8787
-if errorlevel 1 "%TS%" serve --bg 8787
+if not defined TS if exist "%ProgramFiles(x86)%\Tailscale\tailscale.exe" set "TS=%ProgramFiles(x86)%\Tailscale\tailscale.exe"
+if not defined TS (
+  where tailscale >nul 2>&1 && set "TS=tailscale"
+)
+if not defined TS (
+  echo Nie znaleziono tailscale.exe. Zainstaluj Tailscale i zaloguj sie.
+) else (
+  echo Znaleziono Tailscale: %TS%
+  "%TS%" serve --yes --bg 8787
+  if errorlevel 1 "%TS%" serve --bg 8787
+  if errorlevel 1 echo tailscale serve nie wystartowal. Sprawdz logowanie, HTTPS w https://login.tailscale.com/admin/dns i uruchom jako administrator.
+)
 
-for /f "usebackq delims=" %%A in (`powershell -NoProfile -Command "$s = & '%TS%' status --json | ConvertFrom-Json; $s.Self.DNSName.TrimEnd('.')"`) do set "DNS=%%A"
+if defined TS for /f "usebackq delims=" %%A in (`powershell -NoProfile -Command "$s = & '%TS%' status --json | ConvertFrom-Json; $s.Self.DNSName.TrimEnd('.')"`) do set "DNS=%%A"
 if "%DNS%"=="" (
   echo Nie udalo sie odczytac nazwy Tailscale.
   set "LINK=https://krz4czy.github.io/skaner-3d/"

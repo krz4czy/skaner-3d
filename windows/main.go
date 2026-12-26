@@ -2,6 +2,8 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -75,6 +77,7 @@ func main() {
 		}
 	}
 
+	logf("Backend odpowiada na http://127.0.0.1:%s. Uruchamiam Tailscale…", listenPort)
 	publicURL := startTailscale()
 	link := appPage
 	if publicURL != "" {
@@ -85,7 +88,7 @@ func main() {
 	if publicURL != "" {
 		fmt.Println("Adres backendu:", publicURL)
 	} else {
-		fmt.Println("Nie udało się uruchomić tailscale serve. Sprawdź, czy Tailscale jest zalogowany i czy HTTPS jest włączone w tailnecie.")
+		fmt.Println("Telefon nie dostanie jeszcze adresu HTTPS. Popraw Tailscale według komunikatu powyżej i uruchom Skaner3D.exe ponownie.")
 		fmt.Println("Lokalnie backend słucha na http://127.0.0.1:" + listenPort)
 	}
 	fmt.Println("Link dla telefonu:")
@@ -374,48 +377,129 @@ func waitHealth() error {
 }
 
 func startTailscale() string {
+	logf("Szukam tailscale.exe…")
 	tailscale := findTailscale()
 	if tailscale == "" {
 		fmt.Println("Nie znaleziono tailscale.exe.")
+		fmt.Println("Zainstaluj Tailscale z https://tailscale.com/download/windows i zaloguj się.")
+		fmt.Println("Sprawdziłem PATH oraz C:\\Program Files\\Tailscale\\tailscale.exe.")
 		return ""
 	}
-	attempts := [][]string{
-		{"serve", "--bg", "--https=443", listenPort},
-		{"serve", "--bg", "--https=443", "http://127.0.0.1:" + listenPort},
-		{"serve", "--bg", listenPort},
+	logf("Znaleziono Tailscale: %s", tailscale)
+
+	logf("Czytam stan: tailscale status --json")
+	statusOut, statusErr := runTailscale(tailscale, 20*time.Second, "status", "--json")
+	if statusErr != nil {
+		fmt.Println("Nie udało się odczytać stanu Tailscale.")
+		printTailscaleOutput(statusOut)
+		fmt.Println(classifyTailscaleFailure(statusOut, statusErr))
+		return ""
 	}
+	state := parseTailscaleStatus([]byte(statusOut))
+	logf("Stan Tailscale: %s", state.BackendState)
+	if msg := tailscaleStateError(state); msg != "" {
+		fmt.Println(msg)
+		return ""
+	}
+	if state.DNSName == "" {
+		fmt.Println("Tailscale działa, ale nie podał nazwy DNS tego komputera.")
+		fmt.Println("W panelu https://login.tailscale.com/admin/dns włącz MagicDNS, potem uruchom Skaner3D.exe ponownie.")
+		return ""
+	}
+	logf("Nazwa w tailnecie: %s", state.DNSName)
+	if state.HTTPSKnown && !state.HTTPSEnabled {
+		fmt.Println(httpsDisabledMessage())
+		return ""
+	}
+
+	attempts := [][]string{
+		{"serve", "--yes", "--bg", listenPort},
+		{"serve", "--bg", listenPort},
+		{"serve", "--yes", "--bg", "--https=443", listenPort},
+		{"serve", "--bg", "--https=443", "http://127.0.0.1:" + listenPort},
+	}
+	var lastOut string
+	var lastErr error
 	served := false
 	for _, args := range attempts {
-		cmd := exec.Command(tailscale, args...)
-		out, err := cmd.CombinedOutput()
-		fmt.Print(string(out))
+		logf("Uruchamiam: tailscale %s", strings.Join(args, " "))
+		out, err := runTailscale(tailscale, 25*time.Second, args...)
+		printTailscaleOutput(out)
+		lastOut, lastErr = out, err
 		if err == nil {
 			served = true
+			logf("tailscale serve zakończył się powodzeniem.")
+			break
+		}
+		logf("To polecenie serve nie powiodło się: %v", err)
+		if unknownFlag(out, "yes") && containsArg(args, "--yes") {
+			continue
+		}
+		if needsAdmin(out) || httpsDisabled(out) || notLoggedIn(out) || notRunning(out) {
 			break
 		}
 	}
 	if !served {
-		fmt.Println("tailscale serve nie wystartował.")
-	}
-	status, err := exec.Command(tailscale, "status", "--json").Output()
-	if err != nil {
+		fmt.Println(classifyTailscaleFailure(lastOut, lastErr))
 		return ""
 	}
-	name := dnsName(status)
-	if name == "" || !served {
-		return ""
+
+	statusOut, statusErr = runTailscale(tailscale, 20*time.Second, "status", "--json")
+	if statusErr == nil {
+		if name := dnsName([]byte(statusOut)); name != "" {
+			state.DNSName = name
+		}
 	}
-	return "https://" + name
+	return "https://" + state.DNSName
+}
+
+func runTailscale(exe string, timeout time.Duration, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, args...)
+	// A closed stdin stops `tailscale serve` from waiting forever on a hidden y/n prompt.
+	cmd.Stdin = bytes.NewReader(nil)
+	out, err := cmd.CombinedOutput()
+	text := strings.TrimSpace(string(out))
+	if ctx.Err() == context.DeadlineExceeded {
+		return text, fmt.Errorf("Tailscale nie odpowiedział w ciągu %s", timeout)
+	}
+	return text, err
+}
+
+func printTailscaleOutput(out string) {
+	if strings.TrimSpace(out) == "" {
+		logf("(Tailscale nic nie wypisał)")
+		return
+	}
+	fmt.Println(out)
 }
 
 func findTailscale() string {
-	if path, err := exec.LookPath("tailscale"); err == nil {
-		return path
+	for _, name := range []string{"tailscale.exe", "tailscale"} {
+		if path, err := exec.LookPath(name); err == nil && fileExists(path) {
+			return path
+		}
 	}
-	candidates := []string{
-		filepath.Join(os.Getenv("ProgramFiles"), "Tailscale", "tailscale.exe"),
-		filepath.Join(os.Getenv("ProgramFiles(x86)"), "Tailscale", "tailscale.exe"),
+	var candidates []string
+	for _, root := range []string{
+		os.Getenv("ProgramFiles"),
+		os.Getenv("ProgramFiles(x86)"),
+		os.Getenv("ProgramW6432"),
+		os.Getenv("LOCALAPPDATA"),
+	} {
+		if root == "" {
+			continue
+		}
+		candidates = append(candidates,
+			filepath.Join(root, "Tailscale", "tailscale.exe"),
+			filepath.Join(root, "tailscale.exe"),
+		)
 	}
+	candidates = append(candidates,
+		`C:\Program Files\Tailscale\tailscale.exe`,
+		`C:\Program Files (x86)\Tailscale\tailscale.exe`,
+	)
 	for _, candidate := range candidates {
 		if fileExists(candidate) {
 			return candidate
@@ -424,16 +508,133 @@ func findTailscale() string {
 	return ""
 }
 
-func dnsName(statusJSON []byte) string {
-	var status struct {
-		Self struct {
+type tailscaleStatus struct {
+	BackendState string
+	DNSName      string
+	Online       bool
+	HTTPSKnown   bool
+	HTTPSEnabled bool
+}
+
+func parseTailscaleStatus(statusJSON []byte) tailscaleStatus {
+	var raw struct {
+		BackendState string   `json:"BackendState"`
+		CertDomains  []string `json:"CertDomains"`
+		Self         struct {
 			DNSName string `json:"DNSName"`
+			Online  bool   `json:"Online"`
 		} `json:"Self"`
 	}
-	if err := json.Unmarshal(statusJSON, &status); err != nil {
-		return ""
+	var state tailscaleStatus
+	if err := json.Unmarshal(statusJSON, &raw); err != nil {
+		return state
 	}
-	return strings.TrimSuffix(status.Self.DNSName, ".")
+	state.BackendState = raw.BackendState
+	state.DNSName = strings.TrimSuffix(raw.Self.DNSName, ".")
+	state.Online = raw.Self.Online
+	if raw.CertDomains != nil {
+		state.HTTPSKnown = true
+		state.HTTPSEnabled = len(raw.CertDomains) > 0
+	}
+	return state
+}
+
+func dnsName(statusJSON []byte) string {
+	return parseTailscaleStatus(statusJSON).DNSName
+}
+
+func tailscaleStateError(state tailscaleStatus) string {
+	switch state.BackendState {
+	case "NeedsLogin", "NoState":
+		return "Tailscale nie jest zalogowany. Otwórz aplikację Tailscale, zaloguj się, potem uruchom Skaner3D.exe ponownie."
+	case "NeedsMachineAuth":
+		return "To urządzenie czeka na zatwierdzenie w Tailscale. Wejdź na https://login.tailscale.com/admin/machines i zatwierdź komputer."
+	case "Stopped":
+		return "Tailscale jest zatrzymany. Otwórz aplikację Tailscale z menu Start, połącz ją, potem uruchom Skaner3D.exe ponownie."
+	case "Starting":
+		return "Tailscale jeszcze się uruchamia. Poczekaj chwilę i uruchom Skaner3D.exe ponownie."
+	}
+	if state.BackendState != "" && state.BackendState != "Running" {
+		return "Tailscale nie jest gotowy (stan: " + state.BackendState + "). Otwórz aplikację Tailscale i sprawdź, czy jest połączona."
+	}
+	if state.BackendState == "Running" && !state.Online {
+		return "Tailscale jest uruchomiony, ale ten komputer jest offline. Sprawdź internet i połączenie Tailscale."
+	}
+	return ""
+}
+
+func classifyTailscaleFailure(out string, err error) string {
+	switch {
+	case httpsDisabled(out):
+		return httpsDisabledMessage()
+	case needsAdmin(out):
+		return "Tailscale serve wymaga zgody administratora. Zamknij to okno, kliknij Skaner3D.exe prawym przyciskiem i wybierz „Uruchom jako administrator”."
+	case notLoggedIn(out):
+		return "Tailscale nie jest zalogowany. Otwórz aplikację Tailscale, zaloguj się, potem uruchom Skaner3D.exe ponownie."
+	case notRunning(out):
+		return "Tailscale nie jest uruchomiony. Otwórz aplikację Tailscale z menu Start i poczekaj, aż będzie połączony."
+	case err != nil && strings.Contains(err.Error(), "nie odpowiedział"):
+		return "Tailscale serve czekał na potwierdzenie i został przerwany. Jeśli w przeglądarce otworzyła się strona Tailscale, zatwierdź ją. Jeśli nie, włącz HTTPS w https://login.tailscale.com/admin/dns i uruchom Skaner3D.exe ponownie."
+	default:
+		if err != nil {
+			return "Nie udało się włączyć tailscale serve: " + err.Error()
+		}
+		return "Nie udało się włączyć tailscale serve."
+	}
+}
+
+func httpsDisabledMessage() string {
+	return "W tailnecie wyłączone są certyfikaty HTTPS, więc iPhone nie połączy się przez adres https://….ts.net.\n" +
+		"Włącz je tak:\n" +
+		"1. Otwórz https://login.tailscale.com/admin/dns\n" +
+		"2. Włącz MagicDNS, jeśli jest wyłączone.\n" +
+		"3. W sekcji HTTPS Certificates kliknij Enable HTTPS i potwierdź, że nazwy urządzeń trafią do publicznego rejestru.\n" +
+		"Potem uruchom Skaner3D.exe ponownie."
+}
+
+func httpsDisabled(out string) bool {
+	text := strings.ToLower(out)
+	return strings.Contains(text, "https is not enabled") ||
+		strings.Contains(text, "https cert") ||
+		strings.Contains(text, "does not support getting tls certs") ||
+		strings.Contains(text, "no https") ||
+		strings.Contains(text, "enable https")
+}
+
+func needsAdmin(out string) bool {
+	text := strings.ToLower(out)
+	return strings.Contains(text, "access denied") ||
+		strings.Contains(text, "administrator") ||
+		strings.Contains(text, "requires elevation") ||
+		strings.Contains(text, "must be run as")
+}
+
+func notLoggedIn(out string) bool {
+	text := strings.ToLower(out)
+	return strings.Contains(text, "logged out") ||
+		strings.Contains(text, "needslogin") ||
+		strings.Contains(text, "not logged in")
+}
+
+func notRunning(out string) bool {
+	text := strings.ToLower(out)
+	return strings.Contains(text, "failed to connect to local tailscale") ||
+		strings.Contains(text, "tailscaled is not running") ||
+		strings.Contains(text, "is tailscale running")
+}
+
+func unknownFlag(out, flag string) bool {
+	text := strings.ToLower(out)
+	return strings.Contains(text, "flag provided but not defined") && strings.Contains(text, flag)
+}
+
+func containsArg(args []string, want string) bool {
+	for _, arg := range args {
+		if arg == want {
+			return true
+		}
+	}
+	return false
 }
 
 func printQR(python, link string) {
