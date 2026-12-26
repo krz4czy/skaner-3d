@@ -6,8 +6,12 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
+
+# Embedded Windows Python ignores the script directory when python*._pth exists.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from meshutil import cleanup_mesh, export_all
 

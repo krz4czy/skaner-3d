@@ -23,15 +23,7 @@ if not exist "%PY%" (
   echo Pobieram przenosnego Pythona...
   powershell -NoProfile -Command "Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip' -OutFile '%ROOT%\python-embed.zip'"
   powershell -NoProfile -Command "Expand-Archive -Force '%ROOT%\python-embed.zip' '%ROOT%\python'"
-  > "%ROOT%\python\python312._pth" (
-    echo python312.zip
-    echo .
-    echo Lib\site-packages
-    echo import site
-  )
   powershell -NoProfile -Command "Invoke-WebRequest -Uri 'https://bootstrap.pypa.io/get-pip.py' -OutFile '%ROOT%\get-pip.py'"
-  "%PY%" "%ROOT%\get-pip.py" --no-warn-script-location
-  if errorlevel 1 goto :fail
 )
 
 mkdir "%ROOT%\backend" >nul 2>&1
@@ -44,6 +36,19 @@ if exist "%HERE%backend\server.py" (
 ) else (
   echo Brak plikow backendu obok launchera. Uzyj Skaner3D.exe z wydania.
   goto :fail
+)
+
+rem Embedded Python ignores the script folder unless backend is listed in ._pth.
+> "%ROOT%\python\python312._pth" (
+  echo python312.zip
+  echo .
+  echo Lib\site-packages
+  echo %ROOT%\backend
+  echo import site
+)
+if not exist "%ROOT%\python\Lib\site-packages\pip" (
+  "%PY%" "%ROOT%\get-pip.py" --no-warn-script-location
+  if errorlevel 1 goto :fail
 )
 
 if not exist "%ROOT%\python\packages.ok" (

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import traceback
@@ -13,6 +14,9 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+# Embedded Windows Python ignores the script directory when python*._pth exists.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from meshutil import export_all, load_mesh
 from pipeline import PipelineError, gpu_available, reconstruct

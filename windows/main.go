@@ -118,7 +118,6 @@ func extractPayload(dest string) error {
 	if err != nil {
 		return err
 	}
-	wroteServer := false
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -130,12 +129,11 @@ func extractPayload(dest string) error {
 		if err := os.WriteFile(filepath.Join(dest, entry.Name()), data, 0644); err != nil {
 			return err
 		}
-		if entry.Name() == "server.py" {
-			wroteServer = true
-		}
 	}
-	if !wroteServer {
-		return fmt.Errorf("w launcherze brakuje plików backendu")
+	for _, name := range []string{"server.py", "pipeline.py", "meshutil.py", "requirements.txt"} {
+		if !fileExists(filepath.Join(dest, name)) {
+			return fmt.Errorf("w launcherze brakuje pliku backendu: %s", name)
+		}
 	}
 	return nil
 }
@@ -182,32 +180,50 @@ func installVCRuntime(root string) error {
 
 func ensurePython(root string) error {
 	python := filepath.Join(root, "python", "python.exe")
-	if fileExists(python) {
-		return nil
+	if !fileExists(python) {
+		logf("Pobieram przenośnego Pythona %s…", pythonVer)
+		zipPath := filepath.Join(root, "python-embed.zip")
+		embedURL := "https://www.python.org/ftp/python/" + pythonVer + "/python-" + pythonVer + "-embed-amd64.zip"
+		if err := download(embedURL, zipPath); err != nil {
+			return err
+		}
+		dir := filepath.Join(root, "python")
+		if err := unzip(zipPath, dir); err != nil {
+			return err
+		}
+		if err := writePythonPath(root); err != nil {
+			return err
+		}
+		getPip := filepath.Join(root, "get-pip.py")
+		if err := download("https://bootstrap.pypa.io/get-pip.py", getPip); err != nil {
+			return err
+		}
+		cmd := exec.Command(python, getPip, "--no-warn-script-location")
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			return err
+		}
 	}
-	logf("Pobieram przenośnego Pythona %s…", pythonVer)
-	zipPath := filepath.Join(root, "python-embed.zip")
-	embedURL := "https://www.python.org/ftp/python/" + pythonVer + "/python-" + pythonVer + "-embed-amd64.zip"
-	if err := download(embedURL, zipPath); err != nil {
+	// Existing installs keep the old ._pth, which hides backend\ from imports.
+	return writePythonPath(root)
+}
+
+func writePythonPath(root string) error {
+	dir := filepath.Join(root, "python")
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	dir := filepath.Join(root, "python")
-	if err := unzip(zipPath, dir); err != nil {
+	backend, err := filepath.Abs(filepath.Join(root, "backend"))
+	if err != nil {
 		return err
 	}
 	pth := filepath.Join(dir, "python312._pth")
-	content := "python312.zip\n.\nLib\\site-packages\nimport site\n"
-	if err := os.WriteFile(pth, []byte(content), 0644); err != nil {
-		return err
-	}
-	getPip := filepath.Join(root, "get-pip.py")
-	if err := download("https://bootstrap.pypa.io/get-pip.py", getPip); err != nil {
-		return err
-	}
-	cmd := exec.Command(python, getPip, "--no-warn-script-location")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	return os.WriteFile(pth, []byte(pythonPthContent(backend)), 0644)
+}
+
+func pythonPthContent(backend string) string {
+	return "python312.zip\n.\nLib\\site-packages\n" + backend + "\nimport site\n"
 }
 
 func ensurePackages(root string) error {
@@ -506,6 +522,7 @@ func download(rawURL, dest string) error {
 		return err
 	}
 	fmt.Printf("  pobrano %.1f MB\n", float64(written)/1e6)
+	_ = os.Remove(dest)
 	return os.Rename(tmp, dest)
 }
 
